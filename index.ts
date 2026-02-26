@@ -890,42 +890,10 @@ export default async function (pi: ExtensionAPI) {
     streamSimple: streamCursorCli,
   });
 
-  // ---------------------------------------------------------------------------
-  // Session lifecycle: map Pi session file → Cursor chat ID
-  // session_start = initial load; session_switch = /new or /resume (reuse or create)
-  // ---------------------------------------------------------------------------
-
-  async function ensureChatForSession(sessionId: string): Promise<string | null> {
-    let chatId = sessionIdToChatId.get(sessionId);
-    if (!chatId) {
-      try {
-        chatId = await runAgentCreateChat(agentPath);
-        sessionIdToChatId.set(sessionId, chatId);
-        persistCursorSessions();
-      } catch {
-        return null;
-      }
-    }
-    return chatId;
-  }
-
-  pi.on("session_start", async (_event, ctx) => {
-    try {
-      await ensureChatForSession(ctx.sessionManager.getSessionId() ?? "");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (ctx.hasUI) ctx.ui.notify(`Cursor: could not create chat: ${msg}`, "warn");
-    }
-  });
-
-  pi.on("session_switch", async (_event, ctx) => {
-    try {
-      await ensureChatForSession(ctx.sessionManager.getSessionId() ?? "");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (ctx.hasUI) ctx.ui.notify(`Cursor: could not create chat: ${msg}`, "warn");
-    }
-  });
+  // We do not create Cursor chats on session_start or session_switch. Pi does not
+  // persist empty sessions until there is at least one message. Creating only in
+  // streamCursorCli (when the user sends a prompt) avoids orphan Cursor chats for
+  // sessions that never get a message and never get persisted.
 
   // ---------------------------------------------------------------------------
   // Slash commands for Cursor auth management

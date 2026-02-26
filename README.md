@@ -235,10 +235,9 @@ pi -e npm:@netandreus/pi-cursor-provider --provider cursor --model auto
 
 The extension keeps **one Cursor chat per Pi session** and reuses it when you switch back. It maintains a registry **Pi session ID → Cursor chat ID**:
 
-- When the framework calls the provider’s `streamSimple`, it passes **`options.sessionId`** (the current Pi session’s UUID). The extension uses that to look up the Cursor chat ID in the registry, or creates one and persists it if the session isn’t in the registry yet. **No global “current session” variable** is used; the session is determined from the stream call’s options.
-- On **session_start** and **session_switch**, the extension ensures the current session has a Cursor chat in the registry (create + persist if missing), so the first prompt in a session doesn’t have to create it inside the stream path.
+- When the framework calls the provider’s `streamSimple`, it passes **`options.sessionId`** (the current Pi session’s UUID). The extension looks up the Cursor chat ID in the registry; if the session is not in the registry, it runs `agent create-chat`, stores the mapping, and persists it. **Cursor chats are created only when the user sends a prompt**, not when a new Pi session is opened. That way we avoid creating Cursor chats for empty Pi sessions that never get a message (Pi does not persist those to disk).
 
-The mapping is persisted to **`~/.pi/agent/cursor/sessions.json`** (JSON array of `{ "piSessionId": "<uuid>", "cursorChatId": "<uuid>" }`). It is loaded when the extension starts and saved whenever a new Pi session gets a Cursor chat.
+The mapping is persisted to **`~/.pi/agent/cursor/sessions.json`** (JSON array of `{ "piSessionId": "<uuid>", "cursorChatId": "<uuid>" }`). It is loaded when the extension starts and saved whenever a new Pi session gets a Cursor chat (on first prompt).
 
 Each Pi turn spawns a Cursor Agent CLI subprocess:
 
