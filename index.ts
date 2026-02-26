@@ -337,11 +337,24 @@ function runAgentModels(agentPath: string): Promise<CursorModelDef[]> {
 // Session registry: Pi session ID → Cursor chat ID
 // The framework passes options.sessionId (Pi session UUID) when calling streamSimple.
 // We key the registry by that so no global "current" state is needed.
-// Persisted to ~/.pi/agent/cursor/sessions.json so it survives Pi restarts.
+// Persisted per project at ~/.pi/agent/sessions/<encoded-cwd>/cursor_chats.json
+// (same layout as Pi's session files, so one cursor_chats.json per project folder).
 // ---------------------------------------------------------------------------
 
-const CURSOR_SESSIONS_DIR = join(homedir(), ".pi", "agent", "cursor");
-const CURSOR_SESSIONS_PATH = join(CURSOR_SESSIONS_DIR, "sessions.json");
+const PI_AGENT_DIR = join(homedir(), ".pi", "agent");
+
+/**
+ * Encode cwd into the same safe directory name Pi uses under ~/.pi/agent/sessions/.
+ * @see SessionManager.getDefaultSessionDir in pi-coding-agent
+ */
+function encodeCwdForSessionDir(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+function getCursorChatsPath(cwd: string): string {
+  const sessionParentDir = join(PI_AGENT_DIR, "sessions", encodeCwdForSessionDir(cwd));
+  return join(sessionParentDir, "cursor_chats.json");
+}
 
 /** Pi session ID (UUID) → Cursor chat ID. Key comes from options.sessionId at stream time. */
 const sessionIdToChatId = new Map<string, string>();
@@ -351,10 +364,11 @@ interface SessionsJsonEntry {
   cursorChatId: string;
 }
 
-function loadCursorSessions(): void {
+function loadCursorSessions(cwd: string): void {
   sessionIdToChatId.clear();
+  const path = getCursorChatsPath(cwd);
   try {
-    const raw = readFileSync(CURSOR_SESSIONS_PATH, "utf8");
+    const raw = readFileSync(path, "utf8");
     const entries: SessionsJsonEntry[] = JSON.parse(raw);
     if (Array.isArray(entries)) {
       for (const { piSessionId, cursorChatId } of entries) {
@@ -368,13 +382,15 @@ function loadCursorSessions(): void {
   }
 }
 
-function persistCursorSessions(): void {
+function persistCursorSessions(cwd: string): void {
   try {
-    mkdirSync(CURSOR_SESSIONS_DIR, { recursive: true });
+    const path = getCursorChatsPath(cwd);
+    const dir = join(path, "..");
+    mkdirSync(dir, { recursive: true });
     const entries: SessionsJsonEntry[] = Array.from(sessionIdToChatId.entries()).map(
       ([piSessionId, cursorChatId]) => ({ piSessionId, cursorChatId }),
     );
-    writeFileSync(CURSOR_SESSIONS_PATH, JSON.stringify(entries, null, 2), "utf8");
+    writeFileSync(path, JSON.stringify(entries, null, 2), "utf8");
   } catch (err) {
     // Log to stderr so it's visible in print mode; avoid throwing and breaking the flow
     console.error("Cursor provider: failed to persist sessions:", err);
@@ -624,15 +640,14 @@ function streamCursorCli(
         process.env["AGENT_PATH"] ??
         "agent";
 
+      const workspacePath = process.cwd();
       const sessionId = (options as { sessionId?: string })?.sessionId ?? "";
       let chatId = sessionIdToChatId.get(sessionId);
       if (!chatId) {
         chatId = await runAgentCreateChat(agentPath);
         sessionIdToChatId.set(sessionId, chatId);
-        persistCursorSessions();
+        persistCursorSessions(workspacePath);
       }
-
-      const workspacePath = process.cwd();
       const resumingChat = true;
       const prompt = buildPromptForCli(context, resumingChat);
       const reasoningLevel = (options as { reasoning?: string })?.reasoning;
@@ -872,7 +887,7 @@ export default async function (pi: ExtensionAPI) {
     process.env["AGENT_PATH"] ??
     "agent";
 
-  loadCursorSessions();
+  loadCursorSessions(process.cwd());
 
   // Attempt dynamic model discovery; fall back to static list on any failure.
   let modelDefs: CursorModelDef[];

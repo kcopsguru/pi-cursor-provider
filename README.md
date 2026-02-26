@@ -237,7 +237,7 @@ The extension keeps **one Cursor chat per Pi session** and reuses it when you sw
 
 - When the framework calls the provider’s `streamSimple`, it passes **`options.sessionId`** (the current Pi session’s UUID). The extension looks up the Cursor chat ID in the registry; if the session is not in the registry, it runs `agent create-chat`, stores the mapping, and persists it. **Cursor chats are created only when the user sends a prompt**, not when a new Pi session is opened. That way we avoid creating Cursor chats for empty Pi sessions that never get a message (Pi does not persist those to disk).
 
-The mapping is persisted to **`~/.pi/agent/cursor/sessions.json`** (JSON array of `{ "piSessionId": "<uuid>", "cursorChatId": "<uuid>" }`). It is loaded when the extension starts and saved whenever a new Pi session gets a Cursor chat (on first prompt).
+The mapping is persisted **per project** at **`~/.pi/agent/sessions/<encoded-cwd>/cursor_chats.json`** (same folder layout as Pi’s session files; `<encoded-cwd>` is the current working directory encoded as a safe directory name). Each file is a JSON array of `{ "piSessionId": "<uuid>", "cursorChatId": "<uuid>" }`. It is loaded when the extension starts (for the current cwd) and saved whenever a new Pi session gets a Cursor chat (on first prompt).
 
 Each Pi turn spawns a Cursor Agent CLI subprocess:
 
