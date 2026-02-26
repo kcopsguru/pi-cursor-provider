@@ -17,6 +17,9 @@
  */
 
 import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type {
   Api,
@@ -331,10 +334,95 @@ function runAgentModels(agentPath: string): Promise<CursorModelDef[]> {
 }
 
 // ---------------------------------------------------------------------------
+// Session registry: Pi session ID → Cursor chat ID
+// The framework passes options.sessionId (Pi session UUID) when calling streamSimple.
+// We key the registry by that so no global "current" state is needed.
+// Persisted to ~/.pi/agent/cursor/sessions.json so it survives Pi restarts.
+// ---------------------------------------------------------------------------
+
+const CURSOR_SESSIONS_DIR = join(homedir(), ".pi", "agent", "cursor");
+const CURSOR_SESSIONS_PATH = join(CURSOR_SESSIONS_DIR, "sessions.json");
+
+/** Pi session ID (UUID) → Cursor chat ID. Key comes from options.sessionId at stream time. */
+const sessionIdToChatId = new Map<string, string>();
+
+interface SessionsJsonEntry {
+  piSessionId: string;
+  cursorChatId: string;
+}
+
+function loadCursorSessions(): void {
+  sessionIdToChatId.clear();
+  try {
+    const raw = readFileSync(CURSOR_SESSIONS_PATH, "utf8");
+    const entries: SessionsJsonEntry[] = JSON.parse(raw);
+    if (Array.isArray(entries)) {
+      for (const { piSessionId, cursorChatId } of entries) {
+        if (typeof piSessionId === "string" && typeof cursorChatId === "string") {
+          sessionIdToChatId.set(piSessionId, cursorChatId);
+        }
+      }
+    }
+  } catch {
+    // File missing or invalid: start with empty map
+  }
+}
+
+function persistCursorSessions(): void {
+  try {
+    mkdirSync(CURSOR_SESSIONS_DIR, { recursive: true });
+    const entries: SessionsJsonEntry[] = Array.from(sessionIdToChatId.entries()).map(
+      ([piSessionId, cursorChatId]) => ({ piSessionId, cursorChatId }),
+    );
+    writeFileSync(CURSOR_SESSIONS_PATH, JSON.stringify(entries, null, 2), "utf8");
+  } catch (err) {
+    // Log to stderr so it's visible in print mode; avoid throwing and breaking the flow
+    console.error("Cursor provider: failed to persist sessions:", err);
+  }
+}
+
+/**
+ * Run `agent create-chat` and return the new chat ID (UUID).
+ * Rejects on spawn error, non-zero exit, or empty output.
+ */
+function runAgentCreateChat(agentPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const args = ["create-chat"];
+    if (process.env["CURSOR_API_KEY"]) {
+      args.unshift("--api-key", process.env["CURSOR_API_KEY"]);
+    }
+
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(agentPath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+    });
+
+    child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+
+    child.on("error", (err) => reject(err));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(`agent create-chat exited with code ${code}: ${stderr.trim()}`));
+        return;
+      }
+      const chatId = stdout.trim();
+      if (!chatId) {
+        reject(new Error("agent create-chat returned no chat ID"));
+        return;
+      }
+      resolve(chatId);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Prompt serialisation
 // Serialises the Pi context into a single text prompt for the CLI.
-// Cursor CLI receives the conversation as one -p "..." argument; multi-turn
-// history is included as a prefixed transcript (best-effort).
+// When resuming a chat, only new messages (after the last assistant turn) are
+// sent so the Cursor agent keeps multi-turn context without duplication.
 // ---------------------------------------------------------------------------
 
 /**
@@ -351,14 +439,19 @@ function contentBlockToText(block: TextContent | import("@mariozechner/pi-ai").I
   return `[Image: ${block.mimeType}, ~${bytes} bytes — note: image input is not supported by the Cursor Agent CLI; the visual content cannot be passed through]`;
 }
 
-function serializeContext(context: Context): string {
+/**
+ * Serialise a slice of context.messages (and optional system prompt) into one
+ * prompt string for the CLI.
+ */
+function serializeMessages(
+  messages: Context["messages"],
+  systemPrompt?: string,
+): string {
   const lines: string[] = [];
-
-  if (context.systemPrompt) {
-    lines.push(`[System]\n${context.systemPrompt}\n`);
+  if (systemPrompt) {
+    lines.push(`[System]\n${systemPrompt}\n`);
   }
-
-  for (const msg of context.messages) {
+  for (const msg of messages) {
     if (msg.role === "user") {
       const text =
         typeof msg.content === "string"
@@ -380,8 +473,33 @@ function serializeContext(context: Context): string {
       }
     }
   }
-
   return lines.join("\n\n");
+}
+
+/**
+ * Build the prompt to send to the CLI. When resuming a chat (cursorChatId set),
+ * only messages after the last assistant message are sent so the Cursor agent
+ * maintains multi-turn context. System prompt is included only on the first
+ * turn (no assistant in context yet).
+ */
+function buildPromptForCli(context: Context, resumingChat: boolean): string {
+  if (!resumingChat || context.messages.length === 0) {
+    return serializeMessages(context.messages, context.systemPrompt);
+  }
+  // Find last assistant message index so we only send new content
+  let lastAssistantIdx = -1;
+  for (let i = context.messages.length - 1; i >= 0; i--) {
+    if (context.messages[i].role === "assistant") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  const isFirstTurnInChat = lastAssistantIdx < 0;
+  const newMessages = isFirstTurnInChat
+    ? context.messages
+    : context.messages.slice(lastAssistantIdx + 1);
+  const systemPrompt = isFirstTurnInChat ? context.systemPrompt : undefined;
+  return serializeMessages(newMessages, systemPrompt);
 }
 
 // ---------------------------------------------------------------------------
@@ -506,16 +624,28 @@ function streamCursorCli(
         process.env["AGENT_PATH"] ??
         "agent";
 
+      const sessionId = (options as { sessionId?: string })?.sessionId ?? "";
+      let chatId = sessionIdToChatId.get(sessionId);
+      if (!chatId) {
+        chatId = await runAgentCreateChat(agentPath);
+        sessionIdToChatId.set(sessionId, chatId);
+        persistCursorSessions();
+      }
+
       const workspacePath = process.cwd();
-      const prompt = serializeContext(context);
+      const resumingChat = true;
+      const prompt = buildPromptForCli(context, resumingChat);
       const reasoningLevel = (options as { reasoning?: string })?.reasoning;
       const cliModelId = toCursorId(model.id, reasoningLevel);
 
       const args = [
+        "--resume", chatId,
         "--print",
         "--output-format", "stream-json",
         "--model", cliModelId,
         "--trust",
+        "--yolo",
+        "--sandbox", "enabled",
         "--workspace", workspacePath,
         prompt,
       ];
@@ -742,6 +872,8 @@ export default async function (pi: ExtensionAPI) {
     process.env["AGENT_PATH"] ??
     "agent";
 
+  loadCursorSessions();
+
   // Attempt dynamic model discovery; fall back to static list on any failure.
   let modelDefs: CursorModelDef[];
   try {
@@ -756,6 +888,43 @@ export default async function (pi: ExtensionAPI) {
     api: "cursor-cli" as Api,
     models: toProviderModels(modelDefs),
     streamSimple: streamCursorCli,
+  });
+
+  // ---------------------------------------------------------------------------
+  // Session lifecycle: map Pi session file → Cursor chat ID
+  // session_start = initial load; session_switch = /new or /resume (reuse or create)
+  // ---------------------------------------------------------------------------
+
+  async function ensureChatForSession(sessionId: string): Promise<string | null> {
+    let chatId = sessionIdToChatId.get(sessionId);
+    if (!chatId) {
+      try {
+        chatId = await runAgentCreateChat(agentPath);
+        sessionIdToChatId.set(sessionId, chatId);
+        persistCursorSessions();
+      } catch {
+        return null;
+      }
+    }
+    return chatId;
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    try {
+      await ensureChatForSession(ctx.sessionManager.getSessionId() ?? "");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (ctx.hasUI) ctx.ui.notify(`Cursor: could not create chat: ${msg}`, "warn");
+    }
+  });
+
+  pi.on("session_switch", async (_event, ctx) => {
+    try {
+      await ensureChatForSession(ctx.sessionManager.getSessionId() ?? "");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (ctx.hasUI) ctx.ui.notify(`Cursor: could not create chat: ${msg}`, "warn");
+    }
   });
 
   // ---------------------------------------------------------------------------

@@ -231,17 +231,31 @@ pi -e npm:@netandreus/pi-cursor-provider --provider cursor --model auto
 
 ## How it works
 
+### Session and multi-turn context
+
+The extension keeps **one Cursor chat per Pi session** and reuses it when you switch back. It maintains a registry **Pi session ID → Cursor chat ID**:
+
+- When the framework calls the provider’s `streamSimple`, it passes **`options.sessionId`** (the current Pi session’s UUID). The extension uses that to look up the Cursor chat ID in the registry, or creates one and persists it if the session isn’t in the registry yet. **No global “current session” variable** is used; the session is determined from the stream call’s options.
+- On **session_start** and **session_switch**, the extension ensures the current session has a Cursor chat in the registry (create + persist if missing), so the first prompt in a session doesn’t have to create it inside the stream path.
+
+The mapping is persisted to **`~/.pi/agent/cursor/sessions.json`** (JSON array of `{ "piSessionId": "<uuid>", "cursorChatId": "<uuid>" }`). It is loaded when the extension starts and saved whenever a new Pi session gets a Cursor chat.
+
 Each Pi turn spawns a Cursor Agent CLI subprocess:
 
 ```
-agent --print --output-format stream-json --model <id> --trust --workspace <cwd> "<prompt>"
+# First turn (or after /cursor-new): create-chat is called once to get chat_id
+agent create-chat   →  <chat_id>
+
+# Every turn
+agent --resume=<chat_id> --print --output-format stream-json --model <id> --trust --yolo --sandbox enabled --workspace <cwd> "<prompt>"
 ```
 
-The extension serialises the Pi conversation (system prompt + message history) into a single text prompt that is passed to the CLI. The CLI's NDJSON stdout is read line-by-line; `type: "assistant"` events are mapped to Pi stream events (`text_start`, `text_delta`, `text_end`, `done`).
-
-- **Multi-turn context**: The full message history is serialised as a prefixed transcript (`[User] / [Assistant] / [Tool result]`) and sent as a single prompt. Cursor manages its own internal conversation from that point.
+- **First message in a chat**: The full Pi context (system prompt + all messages) is sent as the prompt.
+- **Later messages**: Only new messages (after the last assistant reply) are sent, so the Cursor agent’s existing history is not duplicated.
 - **Token usage**: Cursor CLI does not expose token counts; usage is reported as 0.
 - **Cost tracking**: Models are registered with `cost: 0` since billing goes through your Cursor subscription.
+
+The CLI’s NDJSON stdout is read line-by-line; `type: "assistant"` events are mapped to Pi stream events (`text_start`, `text_delta`, `text_end`, `done`).
 
 ---
 
